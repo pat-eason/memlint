@@ -1,0 +1,6 @@
+Package {
+    name: "memlint"
+    version: "0.1.0"
+    entry: "memlint.main"
+    toolchain: "0.0.25"
+}

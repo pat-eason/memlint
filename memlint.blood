@@ -1,0 +1,138 @@
+/// memlint: check a Claude Code memory folder for drift and measure what its index costs.
+namespace memlint
+
+/// Index lines longer than this are flagged: the index is loaded into every session.
+pub const LINE_BUDGET: u64 = 220
+
+pub struct Note {
+    file: str
+    text: str
+}
+
+pub struct Report {
+    missing: Vec<str> = []
+    unlisted: Vec<str> = []
+    frontmatter: Vec<str> = []
+    dangling: Vec<str> = []
+    long: Vec<(u64, str)> = []
+    index_bytes: u64 = 0
+}
+
+/// Every span found between `open` and `close`.
+pub fn between(text: str, open: str, close: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let parts = text.split(open)
+    for i in 1..parts.len() {
+        let pieces = parts[i].split(close)
+        if pieces.len() >= 2 { out.push(pieces[0].clone()) }
+    }
+    out
+}
+
+priv fn field(text: str, key: str) -> Option<str> {
+    let lines = text.split("\n")
+    if lines.is_empty() || lines[0] != "---" { return .None }
+    for i in 1..lines.len() {
+        if lines[i] == "---" { break }
+        let t = lines[i].trim()
+        if t.starts_with(key) { return .Some(t[key.len()..].trim().replace("\"", "")) }
+    }
+    .None
+}
+
+/// The text outside backtick code spans, where `[[x]]` is a link and not an example.
+pub fn prose(text: str) -> str {
+    let parts = text.split("`")
+    let out = ""
+    for i in 0..parts.len() {
+        if i % 2 == 0 { out.push(parts[i]) }
+        out.push(" ")
+    }
+    out
+}
+
+pub fn lint(index: str, notes: Vec<Note>) -> Report {
+    let r = Report { index_bytes: index.len() }
+    let linked: Set<str> = []
+    for target in between(index, "](", ")") {
+        if target.ends_with(".md") { let _ = linked.insert(target.clone()) }
+    }
+    let names: Set<str> = []
+    let files: Set<str> = []
+    for n in notes {
+        let _ = files.insert(n.file.clone())
+        let _ = names.insert(n.file[0..n.file.len() - 3].clone())
+        if field(n.text, "name:") is .Some(name) { let _ = names.insert(name.clone()) }
+    }
+    for target in linked.items_view() {
+        if !files.contains(target) { r.missing.push(target.clone()) }
+    }
+    for n in notes {
+        if !linked.contains(n.file) { r.unlisted.push(n.file.clone()) }
+        let lacks: Vec<str> = []
+        for key in ["name", "description", "type"] {
+            if field(n.text, "$key:").is_none() { lacks.push(key.clone()) }
+        }
+        if !lacks.is_empty() { r.frontmatter.push("${n.file}: no ${std.text.join(lacks, ", ")}") }
+        for link in between(prose(n.text), "[[", "]]") {
+            if !link.contains("\n") && !names.contains(link) { r.dangling.push("${n.file} -> [[$link]]") }
+        }
+    }
+    let lines = index.split("\n")
+    for i in 0..lines.len() {
+        if lines[i].len() > LINE_BUDGET {
+            let cut = lines[i].floor_char_boundary(70)
+            r.long.push((lines[i].len(), "line ${i + 1}: ${lines[i][0..cut]}"))
+        }
+    }
+    r.long.sort_by { a, b => b.0.cmp(a.0) }
+    r
+}
+
+priv fn section(title: str, items: Vec<str>) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if items.is_empty() { return }
+    std.sys.Stdio.write_out("\n$title (${items.len()})\n")?
+    for x in items { std.sys.Stdio.write_out("  $x\n")? }
+}
+
+priv fn run(dir: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let index = std.sys.Fs.read_text("$dir/MEMORY.md")?
+    let notes: Vec<Note> = []
+    for e in std.sys.Fs.list(dir)? {
+        if e.name.ends_with(".md") && e.name != "MEMORY.md" {
+            notes.push(Note { file: e.name.clone(), text: std.sys.Fs.read_text("$dir/${e.name}")? })
+        }
+    }
+    let r = lint(index, notes)
+    std.sys.Stdio.write_out("${notes.len()} notes; index is ${r.index_bytes} bytes, about ${r.index_bytes / 4} tokens per session\n")?
+    section("Listed in the index but missing", r.missing)?
+    section("Notes the index doesn't list", r.unlisted)?
+    section("Incomplete frontmatter", r.frontmatter)?
+    section("Links to notes that don't exist yet", r.dangling)?
+    let long: Vec<str> = []
+    let excess: u64 = 0
+    for item in r.long {
+        excess += item.0 - LINE_BUDGET
+        if long.len() < 10 { long.push("${item.0} bytes, ${item.1}...") }
+    }
+    if !r.long.is_empty() {
+        std.sys.Stdio.write_out("\n${r.long.len()} index lines are over $LINE_BUDGET bytes; trimming them saves about ${excess / 4} tokens. Longest:\n")?
+        for x in long { std.sys.Stdio.write_out("  $x\n")? }
+    }
+    // Only broken references fail the run; long lines and future links are advice.
+    if r.missing.is_empty() && r.unlisted.is_empty() { 0 } else { 1 }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let argv = std.os.args()
+    let home = std.sys.Env.var("HOME") ?? "."
+    let dir = if argv.is_empty() { "$home/.claude/memory" } else { argv[0].clone() }
+    try {
+        run(dir)?
+    } catch {
+        _ => {
+            std.sys.Stdio.eprintln("memlint: can't read the memory folder at $dir")
+            2
+        }
+    }
+}

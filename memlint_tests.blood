@@ -1,0 +1,24 @@
+namespace memlint
+
+test "finds missing, unlisted, incomplete and dangling notes" {
+    let notes: Vec<Note> = [
+        Note { file: "a.md", text: "---\nname: a\ndescription: d\nmetadata:\n  type: user\n---\nsee [[b]] and [[ghost]]" },
+        Note { file: "b.md", text: "no frontmatter" },
+    ]
+    let r = lint("- [A](a.md) x\n- [Gone](gone.md) y\n", notes)
+    assert r.missing.len() == 1 && r.missing[0] == "gone.md"
+    assert r.unlisted.len() == 1 && r.unlisted[0] == "b.md"
+    assert r.frontmatter.len() == 1 && r.frontmatter[0] == "b.md: no name, description, type"
+    assert r.dangling.len() == 1 && r.dangling[0] == "a.md -> [[ghost]]"
+}
+
+test "flags long index lines without splitting a character" {
+    let long = std.bytes.Bytes.new()
+    for _ in 0..100 { long.push_str("é—") }
+    let r = lint(long.to_str()?, [])
+    assert r.long.len() == 1 && r.long[0].0 == 500
+}
+
+test "links inside code spans are examples, not links" {
+    assert between(prose("a `[[id]]` b [[real]]"), "[[", "]]") == ["real"]
+}
